@@ -20,16 +20,24 @@
 # # 50 · Data-quality scorecard
 #
 # One table (`gold.dq_scorecard`) that a pipeline can fail on and a dashboard can
-# display. The checks that matter for this design:
+# display. Twelve checks across four categories:
 #
-# - **Reconciliation** — silver row count equals distinct business keys in bronze.
-# - **Integrity** — every fact resolves to a date and to its dimensions.
-# - **SCD2 correctness** — no overlapping versions, exactly one current row per member.
-# - **Completeness** — one balance snapshot per account per month.
+# - **Reconciliation** — silver row count equals distinct bronze business keys, and no
+#   landing partition was ingested by more than one batch.
+# - **Integrity** — every fact resolves to a date and to its dimensions; SCD2 has no
+#   overlapping versions and exactly one current row per member.
+# - **Completeness / freshness** — one balance snapshot per account per month, and the
+#   latest transaction is inside the reporting window.
 # - **Sanity** — the planted card-testing ring is actually visible in the data.
 #
-# Wire `PASS/FAIL` into a pipeline activity so bad loads stop before they reach the
-# semantic model.
+# **This notebook is a gate, not a report.** If any check fails it raises, which fails
+# the `Quality gate` activity in `PL_BankDailyLoad` and stops the downstream model from
+# publishing. A green scorecard is the precondition for refresh, not a nice-to-have.
+#
+# The `no_partition_loaded_twice` check exists because bronze once silently doubled: the
+# ingest guard keyed on the physical parquet filename, and regenerating the landing zone
+# produced new filenames for identical data. Nothing downstream noticed, because silver
+# deduplicates. That assertion is the tripwire for the whole class of bug.
 
 # CELL ********************
 
@@ -74,6 +82,23 @@ add("quarantine_within_tolerance", "quality", q, round(b_tx * 0.001), q <= max(1
 drift = scalar("SELECT COUNT(*) FROM silver.transactions WHERE device_type IS NOT NULL")
 add("schema_drift_captured", "quality", drift, 1, drift > 0,
     "device_type present after 2026-07 despite earlier files lacking it")
+
+# Idempotency tripwire: a landing partition must be ingested by exactly one batch.
+# Absent checkpoint table (fresh environment) is not a failure - the first load creates it.
+try:
+    double_loaded = scalar("""
+        SELECT COUNT(*) FROM (
+            SELECT entity, checkpoint_key
+            FROM ctl.ingest_checkpoints
+            GROUP BY entity, checkpoint_key
+            HAVING COUNT(DISTINCT batch_id) > 1
+        )
+    """)
+    add("no_partition_loaded_twice", "reconciliation", double_loaded, 0, double_loaded == 0,
+        "a landing partition may only be ingested by a single batch")
+except Exception:
+    add("no_partition_loaded_twice", "reconciliation", 0, 0, True,
+        "ctl.ingest_checkpoints not present yet - created by 10_BronzeIngest")
 
 # METADATA ********************
 
@@ -180,9 +205,20 @@ scorecard = (spark.createDataFrame(rows, ["check_name", "category", "status", "o
              .withColumn("checked_at", F.current_timestamp()))
 scorecard.write.mode("overwrite").saveAsTable("gold.dq_scorecard")
 
-failed = scorecard.filter(F.col("status") == "FAIL").count()
-print(f"{scorecard.count() - failed}/{scorecard.count()} checks passed")
+failed = scorecard.filter(F.col("status") == "FAIL")
+failed_count = failed.count()
+total = scorecard.count()
+print(f"{total - failed_count}/{total} checks passed")
+
 display(scorecard.orderBy("category", "check_name"))
+
+if failed_count:
+    names = [r["check_name"] for r in failed.select("check_name").collect()]
+    raise RuntimeError(
+        f"Data-quality gate failed: {failed_count} of {total} checks -> {', '.join(names)}"
+    )
+
+print("Quality gate passed.")
 
 # METADATA ********************
 

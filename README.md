@@ -13,16 +13,18 @@ core-banking extracts
         |
   01  generator     12 months of messy extracts (snapshots, drift, dupes, corrections)
         |
-  10  bronze        append-only, file checkpoint, schema evolution
+  10  bronze        append-only, partition-checkpointed, schema evolution
         |
   20  silver        dedupe - type repair - PII hashing - quarantine - DQ
         |
   30  gold dims     SCD2 customer/account, merchant, date
   40  gold facts    transactions, disputes, balance snapshots
         |
-  50  scorecard     11 PASS/FAIL checks
+  50  scorecard     12 PASS/FAIL checks - raises on failure, so it is a gate
         |
   Direct Lake semantic model  ->  Copilot
+
+  PL_BankDailyLoad  orchestrates 10 -> 20 -> 30 -> 40 -> 50, retry 2 per activity
 ```
 
 | Layer | Tables |
@@ -30,13 +32,15 @@ core-banking extracts
 | bronze | customers, accounts, cards, merchants, transactions, disputes, balances, transactions_corrections |
 | silver | the same, plus `quarantine_transactions` and `dq_results` |
 | gold | dim_customer, dim_account, dim_merchant, dim_date, fact_transactions, fact_disputes, fact_balance_snapshot, dq_orphans, dq_scorecard |
+| ctl | ingest_log, ingest_checkpoints |
 
 ## What the pipeline handles
 
 | Problem | Handling | Evidence |
 |---|---|---|
-| Re-running the loader | `_source_file` anti-join; already-ingested files are skipped | re-run loads 0 rows |
+| Re-running the loader | partition checkpoint in `ctl.ingest_checkpoints` | second run loads 0 rows |
 | Re-sent files | duplicates land in bronze, collapse in silver | 4,274 duplicate transactions removed |
+| Landing re-generated | checkpoint is the partition, not the file name; self-heals | repair run logged 0 rows |
 | Schema drift | `device_type` only appears from 2026-07 | `mergeSchema`, earlier rows back-filled with null |
 | Text numerics | corrections arrive as `1.234,56` | parsed once at the bronze edge, raw string retained |
 | PII | names masked, email/phone hashed | `email_hash`, `phone_hash` in silver |
@@ -71,9 +75,10 @@ Expected: **Digital Services** dominates August 2026.
 
 ## Data quality
 
-`gold.dq_scorecard` runs eleven checks and writes PASS/FAIL:
+`gold.dq_scorecard` runs twelve checks and writes PASS/FAIL:
 
 - reconciliation of silver against distinct bronze business keys
+- **no landing partition ingested by more than one batch** (`no_partition_loaded_twice`)
 - quarantine tolerance (<= 0.1% of rows)
 - schema drift captured
 - no orphan facts; every fact date resolves to `dim_date`
@@ -81,6 +86,44 @@ Expected: **Digital Services** dominates August 2026.
 - balance snapshot completeness (one per account per month)
 - dispute integrity (resolved status implies a resolved date)
 - freshness and the planted ring visible
+
+The notebook **raises** when any check fails, which fails the `Quality gate` activity
+and stops the model from being refreshed. A green scorecard is a precondition, not a
+report.
+
+## Orchestration
+
+`PL_BankDailyLoad` is a Fabric Data Pipeline — five notebook activities chained by
+`Succeeded` dependencies, `retry: 2` each. A data-quality failure is deterministic and
+still fails; a transient Fabric session rejection is absorbed by the retry.
+
+See [docs/orchestration.md](docs/orchestration.md) for the design, the incrementality
+model, and the postmortem of the idempotency bug that let bronze double silently.
+
+## dbt
+
+`dbt/` contains the same silver/gold contracts implemented in dbt against a Fabric
+Warehouse — staging models, an SCD2 mart, a fact, and schema tests. It is an
+**alternative** transformation layer to the PySpark notebooks, not a dependency of
+them. See [dbt/README.md](dbt/README.md) for status and how to run it.
+
+## Performance
+
+Measured at ~486k transactions on a trial F4 capacity:
+
+| Step | Runtime |
+|---|---|
+| Bronze ingest | 74-90s |
+| Silver conform | 90-91s |
+| Gold dimensions | 51-82s |
+| Gold facts | 62-67s |
+| Quality gate | 57-60s |
+| **Pipeline wall clock** | **~10 min** |
+
+Roughly 45% of wall clock is session startup and queueing between activities. The
+expensive operation in gold is the **as-of range join** in the facts — it cannot hash,
+so it degrades with partitions rather than rows. At 100x volume that is the first
+thing to change: pre-resolve the version key per event date so facts equi-join.
 
 ## Copilot readiness
 
@@ -146,12 +189,25 @@ Latest Ledger Balance =
 
 ## Model setup (5 minutes, one-time)
 
-1. Open `BankAnalytics` → **Manage relationships → Autodetect** (adds the seven
+1. Open `BankAnalytics` -> **Manage relationships -> Autodetect** (adds the seven
    star-schema relationships from the `*_sk` columns).
 2. Mark `dim_date` as the date table on `dim_date[date]`.
 3. Hide every `*_sk` column and the degenerate IDs from the report view.
 4. Add the measures above.
 5. Add table/column descriptions — that is what turns a model into a Copilot-ready model.
+
+## Rebuild
+
+Run `PL_BankDailyLoad`. Every step is idempotent, so a re-run is safe.
+
+To rebuild by hand, run the notebooks in order:
+
+1. `01_GenerateExtracts` (simulates the source; not part of the pipeline)
+2. `10_BronzeIngest`
+3. `20_SilverConform`
+4. `30_GoldDimensions`
+5. `40_GoldFacts`
+6. `50_QualityScorecard`
 
 ## Trade-offs (deliberate, documented)
 
@@ -165,13 +221,4 @@ Latest Ledger Balance =
 - **Snapshot facts are not additive across time.** Balance measures must select a
   period; the model exposes a latest-month measure for that reason.
 
-## Rebuild
-
-Run in order; every notebook is idempotent:
-
-1. `01_GenerateExtracts`
-2. `10_BronzeIngest`
-3. `20_SilverConform`
-4. `30_GoldDimensions`
-5. `40_GoldFacts`
-6. `50_QualityScorecard`
+See [docs/decisions.md](docs/decisions.md) for the full ADR set.

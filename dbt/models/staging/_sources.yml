@@ -1,0 +1,29 @@
+version: 2
+
+sources:
+  - name: bronze
+    description: >
+      Append-only raw extracts landed by 10_BronzeIngest in BankLakehouse.
+      Read across databases from the warehouse; the lakehouse endpoint itself
+      is read-only, which is why dbt builds into a Warehouse instead.
+    database: BankLakehouse
+    schema: bronze
+    loaded_at_field: _ingest_ts
+    tables:
+      - name: transactions
+        description: Card, ATM, transfer and salary events. Duplicates present by design.
+        freshness:
+          warn_after: {count: 1, period: day}
+          error_after: {count: 7, period: day}
+      - name: transactions_corrections
+        description: Issuer restatements. amount parsed from European text notation.
+      - name: disputes
+        description: Dispute lifecycle. Arrives 1-3 days after the dispute is opened.
+      - name: customers
+        description: Monthly snapshots. Drives the SCD2 customer dimension.
+      - name: accounts
+        description: Monthly snapshots. Drives the SCD2 account dimension.
+      - name: merchants
+        description: Merchant reference with MCC category and the planted ring flag.
+      - name: balances
+        description: Month-end account balances.

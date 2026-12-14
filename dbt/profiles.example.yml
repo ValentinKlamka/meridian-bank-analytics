@@ -1,0 +1,18 @@
+# Copy to profiles.yml and export the environment variables.
+# Never commit profiles.yml — it holds credentials.
+meridian_bank:
+  target: fabric
+  outputs:
+    fabric:
+      type: fabric
+      # Fabric Warehouse SQL endpoint:
+      #   <workspace-id>.datawarehouse.fabric.microsoft.com
+      server: "{{ env_var('FABRIC_SQL_SERVER') }}"
+      port: 1433
+      database: "{{ env_var('FABRIC_WAREHOUSE') }}"   # e.g. BankWarehouse
+      schema: gold
+      authentication: ActiveDirectoryServicePrincipal
+      tenant_id: "{{ env_var('AZURE_TENANT_ID') }}"
+      client_id: "{{ env_var('AZURE_CLIENT_ID') }}"
+      client_secret: "{{ env_var('AZURE_CLIENT_SECRET') }}"
+      threads: 4

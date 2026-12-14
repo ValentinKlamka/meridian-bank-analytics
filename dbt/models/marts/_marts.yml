@@ -1,0 +1,63 @@
+version: 2
+
+models:
+  - name: dim_customer
+    description: >
+      Type-2 customer dimension built from monthly snapshots. One row per version.
+      Tracked attributes are segment, risk_rating, country, city, region and kyc_status.
+      The first version of each customer is back-dated to 1900-01-01 so that activity
+      predating the first extract still resolves to a member.
+    columns:
+      - name: customer_sk
+        description: Surrogate key. Deterministic for a full rebuild.
+        tests:
+          - unique
+          - not_null
+      - name: customer_id
+        description: Natural key. Repeats once per version.
+        tests:
+          - not_null
+      - name: valid_from
+        tests:
+          - not_null
+      - name: is_current
+        description: 1 for the open-ended version only. Exactly one per customer.
+        tests:
+          - accepted_values:
+              values: [0, 1]
+      - name: segment
+        tests:
+          - accepted_values:
+              values: ['Mass', 'Plus', 'Premier', 'Private']
+      - name: risk_rating
+        tests:
+          - accepted_values:
+              values: ['A', 'B', 'C', 'D']
+
+  - name: fact_disputes
+    description: >
+      Dispute grain. The customer is attributed as of the dispute open date,
+      not to the customer's current version.
+    columns:
+      - name: dispute_id
+        tests:
+          - unique
+          - not_null
+      - name: reason_code
+        tests:
+          - not_null
+          - accepted_values:
+              values: ['FRD', 'NRI', 'DUP', 'CRD']
+      - name: status
+        tests:
+          - not_null
+          - accepted_values:
+              values: ['Won', 'Lost', 'Withdrawn', 'Open', 'Under Review']
+      - name: customer_sk
+        description: >
+          Null only when the account or the as-of customer version cannot be resolved.
+          A non-null value must exist in dim_customer.
+        tests:
+          - relationships:
+              to: ref('dim_customer')
+              field: customer_sk

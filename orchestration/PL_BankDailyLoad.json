@@ -1,0 +1,122 @@
+{
+  "properties": {
+    "description": "Daily medallion load for Meridian Bank Analytics. Bronze is partition-checkpointed, so a retried or re-run pipeline never double-loads.",
+    "activities": [
+      {
+        "name": "Bronze ingest",
+        "description": "Append new landing partitions into bronze. Idempotent on (entity, extract_date) via ctl.ingest_checkpoints.",
+        "type": "TridentNotebook",
+        "dependsOn": [],
+        "policy": {
+          "timeout": "0.02:00:00",
+          "retry": 2,
+          "retryIntervalInSeconds": 60,
+          "secureOutput": false,
+          "secureInput": false
+        },
+        "userProperties": [],
+        "typeProperties": {
+          "notebookId": "ce754d08-86ee-480f-a348-a005d7af8734",
+          "workspaceId": "f2298ade-6dd2-4456-91d3-8fbcd24b8b37",
+          "parameters": {}
+        }
+      },
+      {
+        "name": "Silver conform",
+        "description": "Dedupe, type repair, PII hashing, quarantine, data-quality checks.",
+        "type": "TridentNotebook",
+        "dependsOn": [
+          {
+            "activity": "Bronze ingest",
+            "dependencyConditions": ["Succeeded"]
+          }
+        ],
+        "policy": {
+          "timeout": "0.02:00:00",
+          "retry": 2,
+          "retryIntervalInSeconds": 60,
+          "secureOutput": false,
+          "secureInput": false
+        },
+        "userProperties": [],
+        "typeProperties": {
+          "notebookId": "1e58e558-cb9a-4df8-a94f-aa17825d7e8e",
+          "workspaceId": "f2298ade-6dd2-4456-91d3-8fbcd24b8b37",
+          "parameters": {}
+        }
+      },
+      {
+        "name": "Gold dimensions",
+        "description": "SCD2 dim_customer and dim_account, dim_merchant, dim_date.",
+        "type": "TridentNotebook",
+        "dependsOn": [
+          {
+            "activity": "Silver conform",
+            "dependencyConditions": ["Succeeded"]
+          }
+        ],
+        "policy": {
+          "timeout": "0.02:00:00",
+          "retry": 2,
+          "retryIntervalInSeconds": 60,
+          "secureOutput": false,
+          "secureInput": false
+        },
+        "userProperties": [],
+        "typeProperties": {
+          "notebookId": "ec1d88e5-2ae9-49b1-a2d1-f9d59c220a67",
+          "workspaceId": "f2298ade-6dd2-4456-91d3-8fbcd24b8b37",
+          "parameters": {}
+        }
+      },
+      {
+        "name": "Gold facts",
+        "description": "Transactions, disputes and balance snapshots joined as of the event date.",
+        "type": "TridentNotebook",
+        "dependsOn": [
+          {
+            "activity": "Gold dimensions",
+            "dependencyConditions": ["Succeeded"]
+          }
+        ],
+        "policy": {
+          "timeout": "0.02:00:00",
+          "retry": 2,
+          "retryIntervalInSeconds": 60,
+          "secureOutput": false,
+          "secureInput": false
+        },
+        "userProperties": [],
+        "typeProperties": {
+          "notebookId": "304efb70-54be-4933-8911-b4418054da88",
+          "workspaceId": "f2298ade-6dd2-4456-91d3-8fbcd24b8b37",
+          "parameters": {}
+        }
+      },
+      {
+        "name": "Quality gate",
+        "description": "Twelve PASS/FAIL checks. The notebook raises when any check fails, so a broken load never publishes. Retry 2: a data failure is deterministic and still fails, but a transient Fabric session rejection is absorbed.",
+        "type": "TridentNotebook",
+        "dependsOn": [
+          {
+            "activity": "Gold facts",
+            "dependencyConditions": ["Succeeded"]
+          }
+        ],
+        "policy": {
+          "timeout": "0.01:00:00",
+          "retry": 2,
+          "retryIntervalInSeconds": 60,
+          "secureOutput": false,
+          "secureInput": false
+        },
+        "userProperties": [],
+        "typeProperties": {
+          "notebookId": "d638f44e-f33a-4dc2-9d5d-11f0bf2be476",
+          "workspaceId": "f2298ade-6dd2-4456-91d3-8fbcd24b8b37",
+          "parameters": {}
+        }
+      }
+    ]
+  }
+}
